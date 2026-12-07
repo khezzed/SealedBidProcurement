@@ -156,9 +156,11 @@ def main() -> None:
     _log(f"  DEPLOYED -> {addr} | tx={dep_hex}")
 
     # Verify exact gen_getContractCode byte parity
-    code_resp = requests.post(
-        ENDPOINT, json={"jsonrpc": "2.0", "id": 1, "method": "gen_getContractCode", "params": [addr]}, timeout=20
-    ).json()
+    code_resp = _send_with_retry(
+        lambda: requests.post(
+            ENDPOINT, json={"jsonrpc": "2.0", "id": 1, "method": "gen_getContractCode", "params": [addr]}, timeout=20
+        ).json()
+    )
     onchain_bytes = base64.b64decode(code_resp["result"])
     if onchain_bytes != local_bytes:
         raise RuntimeError("On-chain code parity mismatch!")
