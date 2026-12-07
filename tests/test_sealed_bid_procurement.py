@@ -27,7 +27,7 @@ from contracts.sealed_bid_procurement import (
     MAX_REVEAL_DURATION,
     MAX_SPEC_LEN,
     MAX_SUMMARY_LEN,
-    MAX_TENDERS,
+    MAX_ACTIVE_TENDERS_PER_BUYER,
     MAX_VENDORS_PER_TENDER,
     MIN_COMMIT_DURATION,
     MIN_REVEAL_DURATION,
@@ -60,11 +60,25 @@ def test_compute_commitment_hash_basic():
     summary = "High performance microservice meeting spec"
     salt = "secret_salt_123"
 
-    expected_preimage = f"{tender_id}|{vendor.lower()}|{price}|{url}|{summary}|{salt}"
+    expected_preimage = json.dumps(
+        [tender_id, vendor.lower(), price, url, summary, salt],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
     expected_hash = hashlib.sha256(expected_preimage.encode("utf-8")).hexdigest()
 
     actual_hash = compute_commitment_hash(tender_id, vendor, price, url, summary, salt)
     assert actual_hash == expected_hash
+
+    # Unambiguous encoding: distinct (technical_summary, salt) pairs sharing a pipe boundary MUST NOT collide
+    h_pipe_1 = compute_commitment_hash(tender_id, vendor, price, url, "foo|bar", "baz")
+    h_pipe_2 = compute_commitment_hash(tender_id, vendor, price, url, "foo", "bar|baz")
+    assert h_pipe_1 != h_pipe_2
+
+    # Quotes/commas/brackets inside summary or salt also cannot collide across fields
+    h_json_1 = compute_commitment_hash(tender_id, vendor, price, url, 'a","b', "c")
+    h_json_2 = compute_commitment_hash(tender_id, vendor, price, url, "a", 'b","c')
+    assert h_json_1 != h_json_2
 
     # Case insensitivity on vendor address
     mixed_vendor = "0x2222222222222222222222222222222222222222".upper()
@@ -653,19 +667,58 @@ def test_max_vendors_per_tender():
     assert "MAX_VENDORS_EXCEEDED" in str(exc.value)
 
 
-def test_max_tenders():
+def test_per_buyer_active_tender_cap_prevents_global_exhaustion():
     contract = SealedBidProcurement()
-    set_time(1700000000)
+    t0 = 1700000000
+    set_time(t0)
     set_sender(ADDR_BUYER)
 
-    for i in range(MAX_TENDERS):
-        t_id = contract.open_tender(f"Tender {i+1}", "Spec", 500, 100, 100)
+    opened_ids = []
+    for i in range(MAX_ACTIVE_TENDERS_PER_BUYER):
+        t_id = contract.open_tender(f"Buyer1 Tender {i+1}", "Spec", 500, 100, 100)
+        opened_ids.append(t_id)
         assert t_id == i + 1
+    assert contract.get_buyer_active_tender_count(str(ADDR_BUYER)) == MAX_ACTIVE_TENDERS_PER_BUYER
 
-    # 17th tender fails
+    # Same buyer cannot exceed their own active cap
     with pytest.raises(UserError) as exc:
-        contract.open_tender("Tender Overflow", "Spec", 500, 100, 100)
-    assert "MAX_TENDERS_EXCEEDED" in str(exc.value)
+        contract.open_tender("Buyer1 Overflow", "Spec", 500, 100, 100)
+    assert "MAX_ACTIVE_TENDERS_PER_BUYER_EXCEEDED" in str(exc.value)
+
+    # Another arbitrary caller is completely unaffected and can open tenders freely
+    set_sender(ADDR_OTHER)
+    other_id = contract.open_tender("Buyer2 Tender 1", "Spec", 500, 100, 100)
+    assert other_id == MAX_ACTIVE_TENDERS_PER_BUYER + 1
+    assert contract.get_buyer_active_tender_count(str(ADDR_OTHER)) == 1
+
+    # Settling one of Buyer1's tenders frees a slot so Buyer1 can open again (no lifetime cap)
+    set_time(t0 + 250)
+    contract.settle_tender(opened_ids[0])
+    assert contract.get_buyer_active_tender_count(str(ADDR_BUYER)) == MAX_ACTIVE_TENDERS_PER_BUYER - 1
+
+    set_sender(ADDR_BUYER)
+    next_id = contract.open_tender("Buyer1 After Settle", "Spec", 500, 100, 100)
+    assert next_id == MAX_ACTIVE_TENDERS_PER_BUYER + 2
+    assert contract.get_buyer_active_tender_count(str(ADDR_BUYER)) == MAX_ACTIVE_TENDERS_PER_BUYER
+
+
+def test_pipe_boundary_reveal_cannot_spoof_commitment():
+    contract = SealedBidProcurement()
+    t0 = 1700000000
+    set_time(t0)
+    set_sender(ADDR_BUYER)
+    tid = contract.open_tender("Unambiguous Commit", "Spec", 500, 100, 100)
+
+    # Vendor commits with summary="spec|alpha", salt="beta"
+    h = compute_commitment_hash(tid, str(ADDR_VENDOR_A), 200, SAMPLE_URL_A, "spec|alpha", "beta")
+    set_sender(ADDR_VENDOR_A)
+    contract.commit_bid(tid, h)
+
+    set_time(t0 + 120)
+    # Attempting to reveal with shifted pipe boundary summary="spec", salt="alpha|beta" MUST fail
+    with pytest.raises(UserError) as exc:
+        contract.reveal_and_evaluate(tid, 200, SAMPLE_URL_A, "spec", "alpha|beta")
+    assert "COMMITMENT_MISMATCH" in str(exc.value)
 
 
 def test_missing_block_time():

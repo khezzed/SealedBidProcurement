@@ -8,7 +8,7 @@ from datetime import datetime
 # -----------------------------------------------------------------------------
 # Bounds & Constants
 # -----------------------------------------------------------------------------
-MAX_TENDERS = 16
+MAX_ACTIVE_TENDERS_PER_BUYER = 4
 MAX_VENDORS_PER_TENDER = 12
 MAX_REVEAL_ATTEMPTS = 24
 MAX_SPEC_LEN = 400
@@ -99,11 +99,23 @@ def compute_commitment_hash(
     tender_id: int, vendor: str, price: int, evidence_url: str, technical_summary: str, salt: str
 ) -> str:
     """
-    Computes deterministic SHA-256 commitment hash:
-    sha256(f"{tender_id}|{vendor.strip().lower()}|{price}|{evidence_url}|{technical_summary}|{salt}")
+    Computes deterministic, unambiguous SHA-256 commitment hash using canonical JSON array encoding
+    so distinct field values (including delimiter characters like '|' or quotes) can never collide:
+    sha256(json.dumps([tender_id, vendor.strip().lower(), price, evidence_url, technical_summary, salt]))
     """
-    preimage = f"{int(tender_id)}|{str(vendor).strip().lower()}|{int(price)}|{str(evidence_url)}|{str(technical_summary)}|{str(salt)}"
-    return hashlib.sha256(preimage.encode("utf-8")).hexdigest()
+    canonical = json.dumps(
+        [
+            int(tender_id),
+            str(vendor).strip().lower(),
+            int(price),
+            str(evidence_url),
+            str(technical_summary),
+            str(salt),
+        ],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def compute_vickrey_settlement(revealed_bids: list[dict], reserve_price: int) -> dict:
@@ -340,6 +352,7 @@ class SealedBidProcurement(gl.Contract):
     """
     tenders: TreeMap[u256, str]
     tender_counter: u256
+    active_tenders_by_buyer: TreeMap[str, u256]
 
     def __init__(self):
         super().__init__()
@@ -354,8 +367,11 @@ class SealedBidProcurement(gl.Contract):
         commit_duration: int,
         reveal_duration: int,
     ) -> int:
-        if int(self.tender_counter) >= MAX_TENDERS:
-            raise gl.vm.UserError("MAX_TENDERS_EXCEEDED")
+        sender = str(gl.message.sender_address)
+        buyer_key = sender.lower()
+        active_for_buyer = int(self.active_tenders_by_buyer.get(buyer_key, u256(0)))
+        if active_for_buyer >= MAX_ACTIVE_TENDERS_PER_BUYER:
+            raise gl.vm.UserError("MAX_ACTIVE_TENDERS_PER_BUYER_EXCEEDED")
 
         if not isinstance(title, str) or not (1 <= len(title) <= 80):
             raise gl.vm.UserError("INVALID_TITLE_LENGTH")
@@ -385,10 +401,10 @@ class SealedBidProcurement(gl.Contract):
             raise gl.vm.UserError("INVALID_REVEAL_DURATION")
 
         now = _current_timestamp()
-        sender = str(gl.message.sender_address)
 
         self.tender_counter = u256(int(self.tender_counter) + 1)
         tender_id = int(self.tender_counter)
+        self.active_tenders_by_buyer[buyer_key] = u256(active_for_buyer + 1)
 
         tender_data = {
             "id": tender_id,
@@ -542,8 +558,17 @@ class SealedBidProcurement(gl.Contract):
         tender["status"] = settlement["outcome"]
         tender["settlement"] = settlement
 
+        buyer_key = str(tender.get("buyer", "")).lower()
+        cur_active = int(self.active_tenders_by_buyer.get(buyer_key, u256(0)))
+        if cur_active > 0:
+            self.active_tenders_by_buyer[buyer_key] = u256(cur_active - 1)
+
         self.tenders[u256(int(tender_id))] = json.dumps(tender)
         return f"SETTLED:{settlement['outcome']}:WINNER_{settlement['winner']}:CLEARING_{settlement['clearing_price']}"
+
+    @gl.public.view
+    def get_buyer_active_tender_count(self, buyer: str) -> int:
+        return int(self.active_tenders_by_buyer.get(str(buyer).strip().lower(), u256(0)))
 
     @gl.public.view
     def get_tender(self, tender_id: int) -> str:
